@@ -592,3 +592,80 @@
         (ok (var-set governance-token (some token)))
     )
 )
+
+;; Stake governance tokens for voting power
+(define-public (stake-governance (token <ft-trait>) (amount uint) (lock-blocks uint))
+    (let 
+        (
+            (current-stake (default-to 
+                {
+                    amount: u0, 
+                    power: u0, 
+                    lock-until: u0, 
+                    delegation: none
+                } 
+                (map-get? governance-stakes { staker: tx-sender })
+            ))
+            (gov-token (unwrap! (var-get governance-token) ERR-GOVERNANCE-TOKEN-NOT-SET))
+            (power (* amount (+ u1 (/ lock-blocks u1000))))
+        )
+        
+        ;; Verify governance token
+        (asserts! (is-eq (contract-of token) gov-token) ERR-NOT-AUTHORIZED)
+        
+        ;; Transfer governance tokens
+        (try! (contract-call? token transfer amount tx-sender (as-contract tx-sender) none))
+        
+        ;; Update stake record
+        (map-set governance-stakes
+            { staker: tx-sender }
+            {
+                amount: (+ (get amount current-stake) amount),
+                power: (+ (get power current-stake) power),
+                lock-until: (+ stacks-block-height lock-blocks),
+                delegation: (get delegation current-stake)
+            }
+        )
+        
+        (ok power)
+    )
+)
+
+;; Delegate voting power to another address
+(define-public (delegate-votes (delegate-to principal))
+    (let (
+        (current-stake (unwrap! (map-get? governance-stakes { staker: tx-sender }) ERR-NOT-AUTHORIZED))
+    )
+    
+    (map-set governance-stakes
+        { staker: tx-sender }
+        (merge current-stake {
+            delegation: (some delegate-to)
+        })
+    )
+    
+    (ok true))
+)
+
+;; Propose parameter changes through governance
+(define-public (propose-parameter-change (parameter-name (string-ascii 64)) (new-value uint))
+    (let (
+        (proposer-stake (unwrap! (map-get? governance-stakes { staker: tx-sender }) ERR-NOT-AUTHORIZED))
+    )
+    
+    ;; Verify proposer has sufficient stake
+    (asserts! (>= (get power proposer-stake) (var-get governance-threshold)) ERR-NOT-AUTHORIZED)
+    
+    ;; Proposal implementation would go here
+    (ok true))
+)
+
+;; EMERGENCY CONTROLS
+
+;; Toggle emergency shutdown mechanism
+(define-public (toggle-emergency-shutdown)
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-NOT-AUTHORIZED)
+        (ok (var-set emergency-shutdown (not (var-get emergency-shutdown))))
+    )
+)
