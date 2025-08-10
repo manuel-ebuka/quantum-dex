@@ -400,3 +400,101 @@
     
     (ok shares-to-mint))
 )
+
+;; TRADING FUNCTIONS
+
+;; Execute exact input swap from token X to token Y
+(define-public (swap-exact-x-for-y (pool-id uint) (token-x <ft-trait>) (token-y <ft-trait>) (amount-x uint) (min-y uint))
+    (let (
+        (pool (unwrap! (map-get? pools { pool-id: pool-id }) ERR-POOL-NOT-FOUND))
+        (swap-output (unwrap! (calculate-swap-output pool-id amount-x true) ERR-POOL-NOT-FOUND))
+        (output-amount (get output swap-output))
+        (fee-amount (get fee swap-output))
+    )
+    
+    ;; Comprehensive validation checks
+    (asserts! (is-eq (contract-of token-x) (get token-x pool)) ERR-INVALID-PAIR)
+    (asserts! (is-eq (contract-of token-y) (get token-y pool)) ERR-INVALID-PAIR)
+    (asserts! (>= output-amount min-y) ERR-MIN-TOKENS)
+    (asserts! (check-price-impact amount-x (get reserve-x pool)) ERR-PRICE-IMPACT-HIGH)
+    
+    ;; Execute token transfers
+    (try! (contract-call? token-x transfer amount-x tx-sender (as-contract tx-sender) none))
+    (try! (as-contract (contract-call? token-y transfer output-amount (as-contract tx-sender) tx-sender none)))
+    
+    ;; Update pool state
+    (map-set pools
+        { pool-id: pool-id }
+        (merge pool {
+            reserve-x: (+ (get reserve-x pool) amount-x),
+            reserve-y: (- (get reserve-y pool) output-amount),
+            last-block: stacks-block-height
+        })
+    )
+    
+    ;; Track protocol fees
+    (var-set total-fees-collected (+ (var-get total-fees-collected) fee-amount))
+    
+    (ok output-amount))
+)
+
+;; Multi-hop swap for complex trading routes
+(define-public (multi-hop-swap (path (list 10 uint)) (amount-in uint) (min-amount-out uint))
+    (let (
+        (first-pool (unwrap! (map-get? pools { pool-id: (unwrap! (element-at path u0) ERR-INVALID-PAIR) }) ERR-POOL-NOT-FOUND))
+        (current-amount amount-in)
+    )
+    
+    ;; Execute sequential swaps through specified path
+    (fold check-and-execute-swap path current-amount)
+    
+    ;; Verify final output meets minimum requirements
+    (asserts! (>= current-amount min-amount-out) ERR-SLIPPAGE-TOO-HIGH)
+    
+    (ok current-amount))
+)
+
+;; FLASH LOAN SYSTEM
+
+;; Execute flash swap with callback mechanism
+(define-public (flash-swap (pool-id uint) (token-x <ft-trait>) (token-y <ft-trait>) (amount-x uint) (callback-contract principal))
+    (let (
+        (pool (unwrap! (map-get? pools { pool-id: pool-id }) ERR-POOL-NOT-FOUND))
+        (loan-id (var-get next-loan-id))
+        (fee (* amount-x FLASH-LOAN-FEE))
+    )
+    ;; Validate token contracts
+    (asserts! (is-eq (contract-of token-x) (get token-x pool)) ERR-INVALID-PAIR)
+    (asserts! (is-eq (contract-of token-y) (get token-y pool)) ERR-INVALID-PAIR)
+    
+    ;; Create flash loan record
+    (map-set flash-loans
+        { loan-id: loan-id }
+        {
+            borrower: tx-sender,
+            amount: amount-x,
+            token: (contract-of token-x),
+            due-block: (+ stacks-block-height u1)
+        }
+    )
+    
+    ;; Transfer tokens to borrower
+    (try! (as-contract (contract-call? token-x transfer 
+        amount-x 
+        (as-contract tx-sender) 
+        tx-sender 
+        none)))
+    
+    ;; Execute callback function
+    (try! (contract-call? callback-contract execute-flash-swap loan-id pool-id))
+    
+    ;; Verify loan repayment with fee
+    (let ((updated-pool (unwrap! (map-get? pools { pool-id: pool-id }) ERR-POOL-NOT-FOUND)))
+        (asserts! (>= (get reserve-x updated-pool) (+ amount-x fee)) ERR-FLASH-LOAN-FAILED)
+        
+        ;; Update system state
+        (var-set next-loan-id (+ loan-id u1))
+        (var-set total-fees-collected (+ (var-get total-fees-collected) fee))
+        
+        (ok loan-id)))
+)
