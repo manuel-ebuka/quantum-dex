@@ -498,3 +498,97 @@
         
         (ok loan-id)))
 )
+
+;; Flash loan callback execution
+(define-public (execute-flash-swap (loan-id uint) (pool-id uint))
+    (let ((loan (unwrap! (map-get? flash-loans { loan-id: loan-id }) ERR-POOL-NOT-FOUND)))
+        (asserts! (is-eq tx-sender (get borrower loan)) ERR-NOT-AUTHORIZED)
+        (asserts! (<= stacks-block-height (get due-block loan)) ERR-EXPIRED)
+        
+        ;; Implementation specific to callback contract
+        (ok true))
+)
+
+;; YIELD FARMING SYSTEM
+
+;; Create new yield farming opportunity
+(define-public (create-farm (pool-id uint) (reward-token principal) (reward-rate uint))
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-NOT-AUTHORIZED)
+        
+        (map-set yield-farms
+            { pool-id: pool-id }
+            {
+                reward-token: reward-token,
+                reward-per-block: reward-rate,
+                total-staked: u0,
+                last-reward-block: stacks-block-height,
+                accumulated-reward-per-share: u0
+            }
+        )
+        
+        (ok true))
+)
+
+;; Stake liquidity tokens in yield farm
+(define-public (stake-in-farm (pool-id uint) (amount uint))
+    (let (
+        (provider-info (unwrap! (map-get? liquidity-providers { pool-id: pool-id, provider: tx-sender }) ERR-NOT-AUTHORIZED))
+        (farm (unwrap! (map-get? yield-farms { pool-id: pool-id }) ERR-POOL-NOT-FOUND))
+    )
+    
+    ;; Update reward calculations
+    (try! (update-farm-rewards pool-id))
+    
+    ;; Update provider stake information
+    (map-set liquidity-providers
+        { pool-id: pool-id, provider: tx-sender }
+        (merge provider-info {
+            staked-amount: (+ (get staked-amount provider-info) amount),
+            last-stake-block: stacks-block-height
+        })
+    )
+    
+    ;; Update farm total stake
+    (map-set yield-farms
+        { pool-id: pool-id }
+        (merge farm {
+            total-staked: (+ (get total-staked farm) amount)
+        })
+    )
+    
+    (ok true))
+)
+
+;; ORACLE SYSTEM
+
+;; Update time-weighted average price oracle
+(define-public (update-price-oracle (pool-id uint))
+    (let (
+        (pool (unwrap! (map-get? pools { pool-id: pool-id }) ERR-POOL-NOT-FOUND))
+        (time-elapsed (- stacks-block-height (get price-timestamp pool)))
+        (price-cumulative (* (/ (get reserve-y pool) (get reserve-x pool)) time-elapsed))
+    )
+    
+    (map-set pools
+        { pool-id: pool-id }
+        (merge pool {
+            price-cumulative-last: (+ (get price-cumulative-last pool) price-cumulative),
+            price-timestamp: stacks-block-height,
+            twap: (/ price-cumulative time-elapsed)
+        })
+    )
+    
+    (var-set price-oracle-last-update stacks-block-height)
+    (ok true))
+)
+
+;; GOVERNANCE SYSTEM
+
+;; Set governance token for protocol
+(define-public (set-governance-token (token principal))
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-NOT-AUTHORIZED)
+        (ok (var-set governance-token (some token)))
+    )
+)
